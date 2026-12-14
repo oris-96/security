@@ -1,0 +1,76 @@
+name: CI/CD Pipeline
+
+on:
+ workflow_dispatch: 
+ pull_request:
+
+# The built-in token can only read the repo. A job asks for more only if it needs it.
+permissions:
+ contents: read
+
+jobs:
+ build:
+  runs-on: ubuntu-latest
+  steps:
+   - name: Check out the code
+     uses: actions/checkout@v4
+
+   - name: Install Trivy
+     uses: aquasecurity/setup-trivy@v0.2.6
+     with:
+      version: v0.70.0
+
+   # Cheapest check first: is there a secret anywhere in the repo?
+   - name: Secret scan (blocks)
+     run: trivy fs --scanners secret --exit-code 1 .
+
+   # Every step from here runs even if an earlier one failed,
+   # so one red gate never hides another.
+   - name: Set up Python
+     if: ${{ !cancelled() }}
+     uses: actions/setup-python@v5
+     with:
+      python-version: "3.12"
+
+   - name: Install dependencies
+     if: ${{ !cancelled() }}
+     run: pip install -r app/requirements.txt
+
+   - name: Run tests
+     if: ${{ !cancelled() }}
+     run: pytest app/
+
+   - name: Dependency scan (blocks)
+     if: ${{ !cancelled() }}
+     run: trivy fs --scanners vuln --severity HIGH,CRITICAL --exit-code 1 app/
+
+   - name: IaC scan (reports, for now)
+     if: ${{ !cancelled() }}
+     run: trivy config infra/
+
+   - name: Build the Docker image
+     if: ${{ !cancelled() }}
+     run: docker build -t myapi:${{ github.sha }} app/
+
+   - name: Image scan (reports, for now)
+     if: ${{ !cancelled() }}
+     run: trivy image --severity HIGH,CRITICAL myapi:${{ github.sha }}
+
+ # Deploying is the last stage of the lifecycle, so it only happens for main.
+ # A pull request never gets to sign in to AWS.
+ deploy:
+  needs: build
+  if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+  runs-on: ubuntu-latest
+  permissions:
+   id-token: write
+   contents: read
+  steps:
+   - uses: actions/checkout@v4
+   - name: Configure AWS credentials (OIDC)
+     uses: aws-actions/configure-aws-credentials@v4
+     with:
+      role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+      aws-region: us-east-1
+   - name: Deploy
+     run: echo "push image to ECR + update service here"
